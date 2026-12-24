@@ -1,14 +1,21 @@
 package com.jarvis.assistant
 
 import android.Manifest
+import android.annotation.SuppressLint
+import android.app.AlertDialog
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.*
+import android.location.Location
+import android.location.LocationManager
 import android.media.MediaPlayer
+import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.CalendarContract
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -18,9 +25,7 @@ import android.util.Base64
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
-import android.widget.FrameLayout
-import android.widget.LinearLayout
-import android.widget.TextView
+import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -41,6 +46,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private val BACKEND_URL = "https://jarvis-backend.kalkanerdem2021.workers.dev"
 
+    private lateinit var prefs: SharedPreferences
     private lateinit var hologramView: HologramView
     private lateinit var statusText: TextView
     private lateinit var transcriptText: TextView
@@ -76,15 +82,48 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        prefs = getSharedPreferences("jarvis_plugins", Context.MODE_PRIVATE)
         try {
             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         } catch (_: Exception) {}
 
         setupUI()
+        requestNeededPermissions()
 
         try {
             tts = TextToSpeech(this, this)
         } catch (_: Exception) {}
+    }
+
+    private fun requestNeededPermissions() {
+        val needed = mutableListOf<String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.RECORD_AUDIO)
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.ACCESS_FINE_LOCATION)
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.ACCESS_COARSE_LOCATION)
+        }
+        if (needed.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, needed.toTypedArray(), 100)
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun getLastLocation(): Location? {
+        val hasFine = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        val hasCoarse = ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (!hasFine && !hasCoarse) return null
+        return try {
+            val lm = getSystemService(Context.LOCATION_SERVICE) as LocationManager
+            val gps = if (hasFine) lm.getLastKnownLocation(LocationManager.GPS_PROVIDER) else null
+            val net = lm.getLastKnownLocation(LocationManager.NETWORK_PROVIDER)
+            gps ?: net
+        } catch (_: Exception) {
+            null
+        }
     }
 
     override fun onResume() {
@@ -105,19 +144,42 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun setupUI() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
+            gravity = Gravity.CENTER_HORIZONTAL
             setBackgroundColor(Color.parseColor("#020814"))
-            setPadding(48, 80, 48, 80)
+            setPadding(40, 64, 40, 64)
+        }
+
+        val topBar = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
         }
 
         val title = TextView(this).apply {
             text = "J . A . R . V . I . S"
-            textSize = 26f
+            textSize = 28f
             setTextColor(Color.parseColor("#00E5FF"))
             letterSpacing = 0.25f
             gravity = Gravity.CENTER
             typeface = Typeface.MONOSPACE
         }
+
+        val settingsBtn = TextView(this).apply {
+            text = "⚙"
+            textSize = 28f
+            setTextColor(Color.parseColor("#00E5FF"))
+            setPadding(24, 8, 24, 8)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.END or Gravity.CENTER_VERTICAL
+            )
+            setOnClickListener { showPluginsSettingsDialog() }
+        }
+
+        topBar.addView(title)
+        topBar.addView(settingsBtn)
 
         val hologramContainer = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -125,49 +187,145 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             )
         }
         hologramView = HologramView(this).apply {
-            setOnClickListener {
-                handleTap()
-            }
+            setOnClickListener { handleTap() }
         }
         hologramContainer.addView(hologramView)
 
         statusText = TextView(this).apply {
             text = "\"JARVIS\" DEYİN VEYA DOKUNUN"
-            textSize = 15f
+            textSize = 17f
             setTextColor(Color.parseColor("#4FC3F7"))
             letterSpacing = 0.12f
             gravity = Gravity.CENTER
             typeface = Typeface.MONOSPACE
-            setPadding(0, 24, 0, 16)
+            setPadding(0, 24, 0, 18)
         }
 
         transcriptText = TextView(this).apply {
             text = "Sistem çevrimiçi."
-            textSize = 16f
+            textSize = 18f
             setTextColor(Color.parseColor("#B3E5FC"))
             gravity = Gravity.CENTER
             minLines = 3
-            setPadding(16, 12, 16, 24)
+            setPadding(16, 12, 16, 28)
         }
 
-        root.addView(title)
+        root.addView(topBar)
         root.addView(hologramContainer)
         root.addView(statusText)
         root.addView(transcriptText)
         setContentView(root)
     }
 
+    private fun showPluginsSettingsDialog() {
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#061326"))
+            setPadding(48, 36, 48, 24)
+        }
+
+        fun addPluginRow(label: String, key: String, defaultVal: Boolean): Switch {
+            val sw = Switch(this).apply {
+                text = label
+                textSize = 16f
+                setTextColor(Color.parseColor("#E1F5FE"))
+                isChecked = prefs.getBoolean(key, defaultVal)
+                setPadding(0, 20, 0, 20)
+            }
+            container.addView(sw)
+            return sw
+        }
+
+        val gmailSwitch = addPluginRow("📧 Gmail Eklentisi", "plugin_gmail", true)
+        val gmailInput = EditText(this).apply {
+            hint = "Gmail adresiniz (isteğe bağlı)"
+            setHintTextColor(Color.parseColor("#607D8B"))
+            setTextColor(Color.WHITE)
+            setText(prefs.getString("gmail_address", ""))
+        }
+        container.addView(gmailInput)
+
+        val whatsappSwitch = addPluginRow("💬 WhatsApp Eklentisi", "plugin_whatsapp", true)
+        val calendarSwitch = addPluginRow("📅 Takvim Eklentisi", "plugin_calendar", true)
+
+        AlertDialog.Builder(this)
+            .setTitle("JARVIS Eklenti Ayarları")
+            .setView(container)
+            .setPositiveButton("Kaydet") { _, _ ->
+                prefs.edit()
+                    .putBoolean("plugin_gmail", gmailSwitch.isChecked)
+                    .putString("gmail_address", gmailInput.text.toString().trim())
+                    .putBoolean("plugin_whatsapp", whatsappSwitch.isChecked)
+                    .putBoolean("plugin_calendar", calendarSwitch.isChecked)
+                    .apply()
+                Toast.makeText(this, "Eklenti ayarları kaydedildi", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("İptal", null)
+            .show()
+    }
+
+    private fun tryHandleLocalPluginAction(command: String): Boolean {
+        val lower = command.lowercase(Locale("tr", "TR"))
+
+        if ((lower.contains("whatsapp") || lower.contains("mesaj gönder") || lower.contains("mesaj at")) &&
+            prefs.getBoolean("plugin_whatsapp", true)
+        ) {
+            try {
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    setPackage("com.whatsapp")
+                    putExtra(Intent.EXTRA_TEXT, command)
+                }
+                startActivity(intent)
+                speakWithFallbackTTS("WhatsApp'ı açıyorum efendim.")
+                return true
+            } catch (_: Exception) {
+                speakWithFallbackTTS("WhatsApp uygulaması bulunamadı efendim.")
+                return true
+            }
+        }
+
+        if ((lower.contains("mail at") || lower.contains("e-posta") || lower.contains("eposta") || lower.contains("gmail")) &&
+            prefs.getBoolean("plugin_gmail", true)
+        ) {
+            try {
+                val savedMail = prefs.getString("gmail_address", "") ?: ""
+                val intent = Intent(Intent.ACTION_SENDTO).apply {
+                    data = Uri.parse("mailto:$savedMail")
+                    putExtra(Intent.EXTRA_SUBJECT, "JARVIS Notu")
+                    putExtra(Intent.EXTRA_TEXT, command)
+                }
+                startActivity(intent)
+                speakWithFallbackTTS("E-posta ekranını açıyorum efendim.")
+                return true
+            } catch (_: Exception) {}
+        }
+
+        if ((lower.contains("takvim") || lower.contains("etkinlik ekle") || lower.contains("hatırlatıcı ekle")) &&
+            prefs.getBoolean("plugin_calendar", true)
+        ) {
+            try {
+                val intent = Intent(Intent.ACTION_INSERT).apply {
+                    data = CalendarContract.Events.CONTENT_URI
+                    putExtra(CalendarContract.Events.TITLE, command)
+                }
+                startActivity(intent)
+                speakWithFallbackTTS("Takvimi açıyorum efendim.")
+                return true
+            } catch (_: Exception) {}
+        }
+
+        return false
+    }
+
     private fun handleTap() {
         if (isProcessing) return
-
-        if (isSpeaking) {
-            stopAllAudio()
-        }
+        if (isSpeaking) stopAllAudio()
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) {
-            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 100)
+            requestNeededPermissions()
             return
         }
 
@@ -184,9 +342,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             mediaPlayer?.release()
         } catch (_: Exception) {}
         mediaPlayer = null
-        try {
-            tts?.stop()
-        } catch (_: Exception) {}
+        try { tts?.stop() } catch (_: Exception) {}
     }
 
     private fun stopListening() {
@@ -215,11 +371,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         ) return
 
         stopListening()
-
-        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
-            statusText.text = "SES TANIMA KULLANILAMIYOR"
-            return
-        }
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) return
 
         try {
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
@@ -241,17 +393,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 }
 
                 override fun onRmsChanged(rmsdB: Float) {
-                    if (awaitingCommand) {
-                        hologramView.setAudioLevel(rmsdB)
-                    }
+                    if (awaitingCommand) hologramView.setAudioLevel(rmsdB)
                 }
 
                 override fun onBufferReceived(buffer: ByteArray?) {}
 
                 override fun onEndOfSpeech() {
-                    if (awaitingCommand) {
-                        statusText.text = "İŞLENİYOR..."
-                    }
+                    if (awaitingCommand) statusText.text = "İŞLENİYOR..."
                 }
 
                 override fun onError(error: Int) {
@@ -269,21 +417,18 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 override fun onResults(results: Bundle?) {
                     stopListening()
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val spoken = matches?.firstOrNull()?.trim() ?: ""
-                    handleSpokenText(spoken)
+                    handleSpokenText(matches?.firstOrNull()?.trim() ?: "")
                 }
 
                 override fun onPartialResults(partialResults: Bundle?) {
                     val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val partial = matches?.firstOrNull()?.trim() ?: ""
                     val lower = partial.lowercase(Locale("tr", "TR"))
-
                     if (partial.isNotEmpty() && awaitingCommand) {
                         userStartedSpeaking = true
                         mainHandler.removeCallbacks(noSpeechTimeoutRunnable)
                         transcriptText.text = partial
                     }
-
                     if (lower.contains("jarvis") || lower.contains("carvis") || lower.contains("çarvis")) {
                         mainHandler.post {
                             statusText.text = "DİNLİYORUM..."
@@ -301,7 +446,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
                 putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
             }
-
             isListening = true
             speechRecognizer?.startListening(intent)
         } catch (_: Exception) {
@@ -322,44 +466,33 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val lower = spoken.lowercase(Locale("tr", "TR"))
         val wakeDetected = lower.contains("jarvis") || lower.contains("carvis") || lower.contains("çarvis")
 
-        if (wakeDetected) {
-            val command = lower
-                .replace("jarvis", "")
-                .replace("carvis", "")
-                .replace("çarvis", "")
-                .trim()
-
-            if (command.isNotEmpty()) {
-                awaitingCommand = false
-                askBackend(command)
-            } else {
-                awaitingCommand = true
-                speakWithFallbackTTS("Buyurun efendim, sizi dinliyorum.")
-            }
+        val finalCmd = if (wakeDetected) {
+            lower.replace("jarvis", "").replace("carvis", "").replace("çarvis", "").trim()
         } else if (awaitingCommand) {
-            awaitingCommand = false
-            askBackend(spoken)
+            spoken
         } else {
             restartWakeWordListening(400)
+            return
+        }
+
+        if (finalCmd.isEmpty()) {
+            awaitingCommand = true
+            speakWithFallbackTTS("Buyurun efendim, sizi dinliyorum.")
+            return
+        }
+
+        awaitingCommand = false
+        if (!tryHandleLocalPluginAction(finalCmd)) {
+            askBackend(finalCmd)
         }
     }
 
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
             try {
-                val trLocale = Locale("tr", "TR")
-                tts?.language = trLocale
-
-                val bestVoice = tts?.voices
-                    ?.filter { it.locale.language == "tr" }
-                    ?.maxByOrNull { (if (it.quality >= 400) 2 else 0) + (if (it.isNetworkConnectionRequired) 1 else 0) }
-                if (bestVoice != null) {
-                    tts?.voice = bestVoice
-                }
-
+                tts?.language = Locale("tr", "TR")
                 tts?.setPitch(0.90f)
                 tts?.setSpeechRate(1.0f)
-
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         isSpeaking = true
@@ -404,23 +537,36 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         transcriptText.text = "Sen: $command"
         hologramView.setActiveState(HologramView.State.THINKING)
 
+        val loc = getLastLocation()
+
         scope.launch {
             var replyText = "Yanıt alınamadı efendim."
             var audioBase64: String? = null
 
             withContext(Dispatchers.IO) {
                 try {
-                    val json = JSONObject().put("prompt", command).toString()
-                    val body = json.toRequestBody("application/json".toMediaType())
+                    val pluginsJson = JSONObject()
+                        .put("gmail", prefs.getBoolean("plugin_gmail", true))
+                        .put("whatsapp", prefs.getBoolean("plugin_whatsapp", true))
+                        .put("calendar", prefs.getBoolean("plugin_calendar", true))
+
+                    val reqJson = JSONObject()
+                        .put("prompt", command)
+                        .put("plugins", pluginsJson)
+
+                    if (loc != null) {
+                        reqJson.put("lat", loc.latitude)
+                        reqJson.put("lon", loc.longitude)
+                    }
+
+                    val body = reqJson.toString().toRequestBody("application/json".toMediaType())
                     val request = Request.Builder().url(BACKEND_URL).post(body).build()
                     httpClient.newCall(request).execute().use { response ->
                         val resBody = response.body?.string() ?: "{}"
                         val resJson = JSONObject(resBody)
                         replyText = resJson.optString("reply", "Yanıt alınamadı efendim.")
                         val audioVal = resJson.optString("audio", "")
-                        if (audioVal.isNotBlank()) {
-                            audioBase64 = audioVal
-                        }
+                        if (audioVal.isNotBlank()) audioBase64 = audioVal
                     }
                 } catch (e: Exception) {
                     replyText = "Sunucuya bağlanılamadı: ${e.message}"
@@ -475,8 +621,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun speakWithFallbackTTS(text: String) {
         try {
-            val params = Bundle()
-            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, "JARVIS_REPLY")
+            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, Bundle(), "JARVIS_REPLY")
         } catch (_: Exception) {
             isSpeaking = false
             statusText.text = "\"JARVIS\" DEYİN VEYA DOKUNUN"
@@ -491,10 +636,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 100 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
             restartWakeWordListening(300)
-        } else {
-            statusText.text = "MİKROFON İZNİ GEREKLİ"
         }
     }
 
@@ -522,19 +665,14 @@ class HologramView(context: Context) : View(context) {
         style = Paint.Style.FILL
     }
 
-    fun setActiveState(newState: State) {
-        state = newState
-    }
-
-    fun setAudioLevel(rms: Float) {
-        audioLevel = rms.coerceIn(0f, 12f)
-    }
+    fun setActiveState(newState: State) { state = newState }
+    fun setAudioLevel(rms: Float) { audioLevel = rms.coerceIn(0f, 12f) }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val cx = width / 2f
         val cy = height / 2f
-        val baseRadius = (minOf(width, height) * 0.28f) + (audioLevel * 4f)
+        val baseRadius = (minOf(width, height) * 0.34f) + (audioLevel * 5f)
 
         val speed = when (state) {
             State.IDLE -> 0.8f
@@ -559,13 +697,13 @@ class HologramView(context: Context) : View(context) {
         canvas.drawCircle(cx, cy, baseRadius * 1.4f, corePaint)
 
         ringPaint.color = primaryColor
-        ringPaint.strokeWidth = 6f
+        ringPaint.strokeWidth = 7f
         val outerRect = RectF(cx - baseRadius * 1.15f, cy - baseRadius * 1.15f, cx + baseRadius * 1.15f, cy + baseRadius * 1.15f)
         for (i in 0 until 4) {
             canvas.drawArc(outerRect, angle + i * 90f, 55f, false, ringPaint)
         }
 
-        ringPaint.strokeWidth = 3f
+        ringPaint.strokeWidth = 4f
         ringPaint.alpha = 180
         val midRect = RectF(cx - baseRadius * 0.85f, cy - baseRadius * 0.85f, cx + baseRadius * 0.85f, cy + baseRadius * 0.85f)
         for (i in 0 until 6) {
@@ -573,7 +711,7 @@ class HologramView(context: Context) : View(context) {
         }
 
         ringPaint.alpha = 255
-        ringPaint.strokeWidth = 8f
+        ringPaint.strokeWidth = 9f
         canvas.drawCircle(cx, cy, baseRadius * 0.45f, ringPaint)
 
         corePaint.shader = null
@@ -582,7 +720,7 @@ class HologramView(context: Context) : View(context) {
             val rad = Math.toRadians((angle * 1.2 + i * 45).toDouble())
             val px = cx + (baseRadius * 0.65f * cos(rad)).toFloat()
             val py = cy + (baseRadius * 0.65f * sin(rad)).toFloat()
-            canvas.drawCircle(px, py, 6f, corePaint)
+            canvas.drawCircle(px, py, 7f, corePaint)
         }
 
         postInvalidateOnAnimation()
