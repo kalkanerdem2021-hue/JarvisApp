@@ -29,6 +29,7 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.util.Locale
+import java.util.concurrent.TimeUnit
 import kotlin.math.cos
 import kotlin.math.sin
 
@@ -44,11 +45,19 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private var tts: TextToSpeech? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val scope = CoroutineScope(Dispatchers.Main + SupervisorJob())
-    private val httpClient = OkHttpClient()
+
+    // Timeout sorununu çözen 60 saniyelik HTTP istemcisi
+    private val httpClient = OkHttpClient.Builder()
+        .connectTimeout(60, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(60, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
 
     private var isSpeaking = false
     private var isProcessing = false
     private var awaitingCommand = false
+    private var isListening = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -63,12 +72,21 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         } catch (_: Exception) {
             transcriptText.text = "TTS başlatılamadı."
         }
+    }
 
+    override fun onResume() {
+        super.onResume()
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             == PackageManager.PERMISSION_GRANTED
         ) {
-            mainHandler.postDelayed({ startListeningLoop() }, 800)
+            mainHandler.postDelayed({ startListeningLoop() }, 600)
         }
+    }
+
+    override fun onPause() {
+        super.onPause()
+        isListening = false
+        try { speechRecognizer?.cancel() } catch (_: Exception) {}
     }
 
     private fun setupUI() {
@@ -139,7 +157,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         awaitingCommand = true
         statusText.text = "DİNLİYORUM..."
         hologramView.setActiveState(HologramView.State.LISTENING)
-        startListeningLoop()
+        startListeningLoop(forceRestart = true)
     }
 
     override fun onInit(status: Int) {
@@ -148,7 +166,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val trLocale = Locale("tr", "TR")
                 tts?.language = trLocale
 
-                // Daha kaliteli bir Türkçe ses varsa onu seç
                 val bestVoice = tts?.voices
                     ?.filter { it.locale.language == "tr" }
                     ?.maxByOrNull { (if (it.quality >= 400) 2 else 0) + (if (it.isNetworkConnectionRequired) 1 else 0) }
@@ -156,7 +173,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     tts?.voice = bestVoice
                 }
 
-                // Daha tok ve doğal JARVIS tonu
                 tts?.setPitch(0.90f)
                 tts?.setSpeechRate(1.0f)
 
@@ -174,7 +190,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         mainHandler.post {
                             statusText.text = "\"JARVIS\" DEYİN VEYA DOKUNUN"
                             hologramView.setActiveState(HologramView.State.IDLE)
-                            mainHandler.postDelayed({ startListeningLoop() }, 400)
+                            mainHandler.postDelayed({ startListeningLoop(forceRestart = true) }, 400)
                         }
                     }
 
@@ -184,7 +200,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                         mainHandler.post {
                             statusText.text = "\"JARVIS\" DEYİN VEYA DOKUNUN"
                             hologramView.setActiveState(HologramView.State.IDLE)
-                            mainHandler.postDelayed({ startListeningLoop() }, 600)
+                            mainHandler.postDelayed({ startListeningLoop(forceRestart = true) }, 600)
                         }
                     }
                 })
@@ -198,27 +214,43 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             speechRecognizer?.destroy()
             speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
             speechRecognizer?.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {}
+                override fun onReadyForSpeech(params: Bundle?) {
+                    isListening = true
+                }
                 override fun onBeginningOfSpeech() {}
                 override fun onRmsChanged(rmsdB: Float) {
                     hologramView.setAudioLevel(rmsdB)
                 }
                 override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() {}
+                override fun onEndOfSpeech() {
+                    isListening = false
+                }
 
                 override fun onError(error: Int) {
+                    isListening = false
                     if (!isSpeaking && !isProcessing) {
-                        mainHandler.postDelayed({ startListeningLoop() }, 1000)
+                        mainHandler.postDelayed({ startListeningLoop(forceRestart = true) }, 800)
                     }
                 }
 
                 override fun onResults(results: Bundle?) {
+                    isListening = false
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val spoken = matches?.firstOrNull()?.lowercase(Locale("tr", "TR")) ?: ""
                     handleSpokenText(spoken)
                 }
 
-                override fun onPartialResults(partialResults: Bundle?) {}
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val partial = matches?.firstOrNull()?.lowercase(Locale("tr", "TR")) ?: ""
+                    if (partial.contains("jarvis") || partial.contains("carvis") || partial.contains("çarvis")) {
+                        mainHandler.post {
+                            statusText.text = "DİNLİYORUM..."
+                            hologramView.setActiveState(HologramView.State.LISTENING)
+                        }
+                    }
+                }
+
                 override fun onEvent(eventType: Int, params: Bundle?) {}
             })
         } catch (_: Exception) {}
@@ -226,7 +258,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun handleSpokenText(spoken: String) {
         if (spoken.isBlank()) {
-            mainHandler.postDelayed({ startListeningLoop() }, 500)
+            mainHandler.postDelayed({ startListeningLoop(forceRestart = true) }, 400)
             return
         }
 
@@ -250,12 +282,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             awaitingCommand = false
             askBackend(spoken)
         } else {
-            mainHandler.postDelayed({ startListeningLoop() }, 500)
+            mainHandler.postDelayed({ startListeningLoop(forceRestart = true) }, 400)
         }
     }
 
-    private fun startListeningLoop() {
+    private fun startListeningLoop(forceRestart: Boolean = false) {
         if (isSpeaking || isProcessing) return
+        if (isListening && !forceRestart) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
         ) return
@@ -263,157 +296,3 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         try {
             if (speechRecognizer == null) {
                 initSpeechRecognizer()
-            }
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "tr-TR")
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            }
-            speechRecognizer?.cancel()
-            speechRecognizer?.startListening(intent)
-        } catch (_: Exception) {
-            mainHandler.postDelayed({ startListeningLoop() }, 1500)
-        }
-    }
-
-    private fun askBackend(command: String) {
-        isProcessing = true
-        try { speechRecognizer?.cancel() } catch (_: Exception) {}
-        statusText.text = "DÜŞÜNÜYOR..."
-        transcriptText.text = "Sen: $command"
-        hologramView.setActiveState(HologramView.State.THINKING)
-
-        scope.launch {
-            val reply = withContext(Dispatchers.IO) {
-                try {
-                    val json = JSONObject().put("prompt", command).toString()
-                    val body = json.toRequestBody("application/json".toMediaType())
-                    val request = Request.Builder().url(BACKEND_URL).post(body).build()
-                    httpClient.newCall(request).execute().use { response ->
-                        val resBody = response.body?.string() ?: "{}"
-                        JSONObject(resBody).optString("reply", "Yanıt alınamadı efendim.")
-                    }
-                } catch (e: Exception) {
-                    "Sunucuya bağlanılamadı: ${e.message}"
-                }
-            }
-            isProcessing = false
-            transcriptText.text = reply
-            speak(reply)
-        }
-    }
-
-    private fun speak(text: String) {
-        try {
-            val params = Bundle()
-            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, "JARVIS_REPLY")
-        } catch (_: Exception) {
-            isSpeaking = false
-            statusText.text = "\"JARVIS\" DEYİN VEYA DOKUNUN"
-            hologramView.setActiveState(HologramView.State.IDLE)
-            mainHandler.postDelayed({ startListeningLoop() }, 800)
-        }
-    }
-
-    override fun onRequestPermissionsResult(
-        requestCode: Int,
-        permissions: Array<out String>,
-        grantResults: IntArray
-    ) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 100 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            startListeningLoop()
-        } else {
-            statusText.text = "MİKROFON İZNİ GEREKLİ"
-        }
-    }
-
-    override fun onDestroy() {
-        scope.cancel()
-        try { speechRecognizer?.destroy() } catch (_: Exception) {}
-        try { tts?.shutdown() } catch (_: Exception) {}
-        super.onDestroy()
-    }
-}
-
-class HologramView(context: Context) : View(context) {
-    enum class State { IDLE, LISTENING, THINKING, SPEAKING }
-
-    private var state = State.IDLE
-    private var angle = 0f
-    private var audioLevel = 0f
-
-    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.STROKE
-        strokeCap = Paint.Cap.ROUND
-    }
-    private val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        style = Paint.Style.FILL
-    }
-
-    fun setActiveState(newState: State) {
-        state = newState
-    }
-
-    fun setAudioLevel(rms: Float) {
-        audioLevel = rms.coerceIn(0f, 12f)
-    }
-
-    override fun onDraw(canvas: Canvas) {
-        super.onDraw(canvas)
-        val cx = width / 2f
-        val cy = height / 2f
-        val baseRadius = (minOf(width, height) * 0.28f) + (audioLevel * 4f)
-
-        val speed = when (state) {
-            State.IDLE -> 0.8f
-            State.LISTENING -> 2.0f
-            State.THINKING -> 4.5f
-            State.SPEAKING -> 3.0f
-        }
-        angle = (angle + speed) % 360f
-
-        val primaryColor = when (state) {
-            State.IDLE -> Color.parseColor("#00B0FF")
-            State.LISTENING -> Color.parseColor("#00E5FF")
-            State.THINKING -> Color.parseColor("#2979FF")
-            State.SPEAKING -> Color.parseColor("#80D8FF")
-        }
-
-        corePaint.shader = RadialGradient(
-            cx, cy, baseRadius * 1.4f,
-            intArrayOf(Color.argb(120, 0, 229, 255), Color.TRANSPARENT),
-            null, Shader.TileMode.CLAMP
-        )
-        canvas.drawCircle(cx, cy, baseRadius * 1.4f, corePaint)
-
-        ringPaint.color = primaryColor
-        ringPaint.strokeWidth = 6f
-        val outerRect = RectF(cx - baseRadius * 1.15f, cy - baseRadius * 1.15f, cx + baseRadius * 1.15f, cy + baseRadius * 1.15f)
-        for (i in 0 until 4) {
-            canvas.drawArc(outerRect, angle + i * 90f, 55f, false, ringPaint)
-        }
-
-        ringPaint.strokeWidth = 3f
-        ringPaint.alpha = 180
-        val midRect = RectF(cx - baseRadius * 0.85f, cy - baseRadius * 0.85f, cx + baseRadius * 0.85f, cy + baseRadius * 0.85f)
-        for (i in 0 until 6) {
-            canvas.drawArc(midRect, -angle * 1.4f + i * 60f, 35f, false, ringPaint)
-        }
-
-        ringPaint.alpha = 255
-        ringPaint.strokeWidth = 8f
-        canvas.drawCircle(cx, cy, baseRadius * 0.45f, ringPaint)
-
-        corePaint.shader = null
-        corePaint.color = primaryColor
-        for (i in 0 until 8) {
-            val rad = Math.toRadians((angle * 1.2 + i * 45).toDouble())
-            val px = cx + (baseRadius * 0.65f * cos(rad)).toFloat()
-            val py = cy + (baseRadius * 0.65f * sin(rad)).toFloat()
-            canvas.drawCircle(px, py, 6f, corePaint)
-        }
-
-        postInvalidateOnAnimation()
-    }
-}
