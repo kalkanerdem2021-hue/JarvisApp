@@ -55,30 +55,17 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private var isSpeaking = false
     private var isProcessing = false
-    private var awaitingCommand = false
     private var isListening = false
+    private var userStartedSpeaking = false
 
-    // 10 saniye boyunca konuşulmazsa dinlemeyi iptal eden zamanlayıcı
-    private val SILENCE_CANCEL_MS = 10_000L
-    private val silenceTimeoutRunnable = Runnable {
-        if (isListening && !isSpeaking && !isProcessing) {
-            isListening = false
-            awaitingCommand = false
-            try {
-                speechRecognizer?.cancel()
-            } catch (_: Exception) {}
+    // Kullanıcı 10 saniye boyunca HİÇ konuşmaya başlamazsa iptal et
+    private val NO_SPEECH_TIMEOUT_MS = 10_000L
+    private val noSpeechTimeoutRunnable = Runnable {
+        if (isListening && !userStartedSpeaking && !isSpeaking && !isProcessing) {
+            stopListening()
             statusText.text = "SESSİZLİK NEDENİYLE İPTAL EDİLDİ"
             hologramView.setActiveState(HologramView.State.IDLE)
         }
-    }
-
-    private fun resetSilenceTimer() {
-        mainHandler.removeCallbacks(silenceTimeoutRunnable)
-        mainHandler.postDelayed(silenceTimeoutRunnable, SILENCE_CANCEL_MS)
-    }
-
-    private fun cancelSilenceTimer() {
-        mainHandler.removeCallbacks(silenceTimeoutRunnable)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -96,20 +83,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    override fun onResume() {
-        super.onResume()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-            == PackageManager.PERMISSION_GRANTED
-        ) {
-            mainHandler.postDelayed({ startListeningLoop() }, 600)
-        }
-    }
-
     override fun onPause() {
         super.onPause()
-        isListening = false
-        cancelSilenceTimer()
-        try { speechRecognizer?.cancel() } catch (_: Exception) {}
+        stopListening()
     }
 
     private fun setupUI() {
@@ -142,7 +118,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         hologramContainer.addView(hologramView)
 
         statusText = TextView(this).apply {
-            text = "\"JARVIS\" DEYİN VEYA DOKUNUN"
+            text = "KONUŞMAK İÇİN DOKUNUN"
             textSize = 15f
             setTextColor(Color.parseColor("#4FC3F7"))
             letterSpacing = 0.12f
@@ -168,7 +144,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     private fun handleTap() {
-        if (isSpeaking || isProcessing) return
+        if (isProcessing) return
+
+        // Konuşuyorsa sustur ve hemen dinlemeye hazır ol
+        if (isSpeaking) {
+            try { tts?.stop() } catch (_: Exception) {}
+            isSpeaking = false
+        }
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
             != PackageManager.PERMISSION_GRANTED
@@ -177,10 +159,113 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             return
         }
 
-        awaitingCommand = true
-        statusText.text = "DİNLİYORUM..."
-        hologramView.setActiveState(HologramView.State.LISTENING)
-        startListeningLoop(forceRestart = true)
+        // Zaten dinliyorsa iptal et, dinlemiyorsa başlat
+        if (isListening) {
+            stopListening()
+            statusText.text = "KONUŞMAK İÇİN DOKUNUN"
+            hologramView.setActiveState(HologramView.State.IDLE)
+        } else {
+            startFreshListening()
+        }
+    }
+
+    private fun stopListening() {
+        isListening = false
+        userStartedSpeaking = false
+        mainHandler.removeCallbacks(noSpeechTimeoutRunnable)
+        try {
+            speechRecognizer?.cancel()
+            speechRecognizer?.destroy()
+            speechRecognizer = null
+        } catch (_: Exception) {}
+    }
+
+    private fun startFreshListening() {
+        stopListening()
+
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            statusText.text = "SES TANIMA KULLANILAMIYOR"
+            return
+        }
+
+        try {
+            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
+            speechRecognizer?.setRecognitionListener(object : RecognitionListener {
+                override fun onReadyForSpeech(params: Bundle?) {
+                    isListening = true
+                    userStartedSpeaking = false
+                    statusText.text = "DİNLİYORUM..."
+                    hologramView.setActiveState(HologramView.State.LISTENING)
+                    mainHandler.removeCallbacks(noSpeechTimeoutRunnable)
+                    mainHandler.postDelayed(noSpeechTimeoutRunnable, NO_SPEECH_TIMEOUT_MS)
+                }
+
+                override fun onBeginningOfSpeech() {
+                    userStartedSpeaking = true
+                    // Kullanıcı konuşmaya başladı, iptal sayacını kapat
+                    mainHandler.removeCallbacks(noSpeechTimeoutRunnable)
+                }
+
+                override fun onRmsChanged(rmsdB: Float) {
+                    hologramView.setAudioLevel(rmsdB)
+                }
+
+                override fun onBufferReceived(buffer: ByteArray?) {}
+
+                override fun onEndOfSpeech() {
+                    statusText.text = "İŞLENİYOR..."
+                }
+
+                override fun onError(error: Int) {
+                    val wasListening = isListening
+                    stopListening()
+                    if (wasListening && !isSpeaking && !isProcessing) {
+                        statusText.text = "KONUŞMAK İÇİN DOKUNUN"
+                        hologramView.setActiveState(HologramView.State.IDLE)
+                    }
+                }
+
+                override fun onResults(results: Bundle?) {
+                    stopListening()
+                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val spoken = matches?.firstOrNull()?.trim() ?: ""
+                    if (spoken.isNotEmpty()) {
+                        askBackend(spoken)
+                    } else {
+                        statusText.text = "KONUŞMAK İÇİN DOKUNUN"
+                        hologramView.setActiveState(HologramView.State.IDLE)
+                    }
+                }
+
+                override fun onPartialResults(partialResults: Bundle?) {
+                    val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    val partial = matches?.firstOrNull()?.trim() ?: ""
+                    if (partial.isNotEmpty()) {
+                        userStartedSpeaking = true
+                        mainHandler.removeCallbacks(noSpeechTimeoutRunnable)
+                        transcriptText.text = partial
+                    }
+                }
+
+                override fun onEvent(eventType: Int, params: Bundle?) {}
+            })
+
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "tr-TR")
+                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            }
+
+            isListening = true
+            statusText.text = "HAZIRLANIYOR..."
+            speechRecognizer?.startListening(intent)
+        } catch (e: Exception) {
+            stopListening()
+            statusText.text = "KONUŞMAK İÇİN DOKUNUN"
+            transcriptText.text = "Mikrofon başlatılamadı."
+            hologramView.setActiveState(HologramView.State.IDLE)
+        }
     }
 
     override fun onInit(status: Int) {
@@ -202,7 +287,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(utteranceId: String?) {
                         isSpeaking = true
-                        cancelSilenceTimer()
                         mainHandler.post {
                             statusText.text = "KONUŞUYOR..."
                             hologramView.setActiveState(HologramView.State.SPEAKING)
@@ -212,9 +296,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     override fun onDone(utteranceId: String?) {
                         isSpeaking = false
                         mainHandler.post {
-                            statusText.text = "\"JARVIS\" DEYİN VEYA DOKUNUN"
+                            statusText.text = "KONUŞMAK İÇİN DOKUNUN"
                             hologramView.setActiveState(HologramView.State.IDLE)
-                            mainHandler.postDelayed({ startListeningLoop(forceRestart = true) }, 400)
                         }
                     }
 
@@ -222,9 +305,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                     override fun onError(utteranceId: String?) {
                         isSpeaking = false
                         mainHandler.post {
-                            statusText.text = "\"JARVIS\" DEYİN VEYA DOKUNUN"
+                            statusText.text = "KONUŞMAK İÇİN DOKUNUN"
                             hologramView.setActiveState(HologramView.State.IDLE)
-                            mainHandler.postDelayed({ startListeningLoop(forceRestart = true) }, 600)
                         }
                     }
                 })
@@ -232,141 +314,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
-    private fun initSpeechRecognizer() {
-        try {
-            if (!SpeechRecognizer.isRecognitionAvailable(this)) return
-            speechRecognizer?.destroy()
-            speechRecognizer = SpeechRecognizer.createSpeechRecognizer(this)
-            speechRecognizer?.setRecognitionListener(object : RecognitionListener {
-                override fun onReadyForSpeech(params: Bundle?) {
-                    isListening = true
-                    resetSilenceTimer()
-                }
-                override fun onBeginningOfSpeech() {
-                    resetSilenceTimer()
-                }
-                override fun onRmsChanged(rmsdB: Float) {
-                    hologramView.setAudioLevel(rmsdB)
-                    if (rmsdB > 4f) {
-                        resetSilenceTimer()
-                    }
-                }
-                override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() {
-                    isListening = false
-                    cancelSilenceTimer()
-                }
-
-                override fun onError(error: Int) {
-                    isListening = false
-                    cancelSilenceTimer()
-                    if (!isSpeaking && !isProcessing) {
-                        // Konuşma algılanmadıysa veya zaman aşımı olduysa iptal et ve IDLE'da bekle
-                        if (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT) {
-                            awaitingCommand = false
-                            statusText.text = "\"JARVIS\" DEYİN VEYA DOKUNUN"
-                            hologramView.setActiveState(HologramView.State.IDLE)
-                        } else {
-                            mainHandler.postDelayed({ startListeningLoop(forceRestart = true) }, 800)
-                        }
-                    }
-                }
-
-                override fun onResults(results: Bundle?) {
-                    isListening = false
-                    cancelSilenceTimer()
-                    val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val spoken = matches?.firstOrNull()?.lowercase(Locale("tr", "TR")) ?: ""
-                    handleSpokenText(spoken)
-                }
-
-                override fun onPartialResults(partialResults: Bundle?) {
-                    val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
-                    val partial = matches?.firstOrNull()?.lowercase(Locale("tr", "TR")) ?: ""
-                    if (partial.isNotBlank()) {
-                        resetSilenceTimer()
-                    }
-                    if (partial.contains("jarvis") || partial.contains("carvis") || partial.contains("çarvis")) {
-                        mainHandler.post {
-                            statusText.text = "DİNLİYORUM..."
-                            hologramView.setActiveState(HologramView.State.LISTENING)
-                        }
-                    }
-                }
-
-                override fun onEvent(eventType: Int, params: Bundle?) {}
-            })
-        } catch (_: Exception) {}
-    }
-
-    private fun handleSpokenText(spoken: String) {
-        if (spoken.isBlank()) {
-            awaitingCommand = false
-            statusText.text = "\"JARVIS\" DEYİN VEYA DOKUNUN"
-            hologramView.setActiveState(HologramView.State.IDLE)
-            return
-        }
-
-        val wakeDetected = spoken.contains("jarvis") || spoken.contains("carvis") || spoken.contains("çarvis")
-
-        if (wakeDetected) {
-            val command = spoken
-                .replace("jarvis", "")
-                .replace("carvis", "")
-                .replace("çarvis", "")
-                .trim()
-
-            if (command.isNotEmpty()) {
-                awaitingCommand = false
-                askBackend(command)
-            } else {
-                awaitingCommand = true
-                speak("Buyurun efendim, sizi dinliyorum.")
-            }
-        } else if (awaitingCommand) {
-            awaitingCommand = false
-            askBackend(spoken)
-        } else {
-            mainHandler.postDelayed({ startListeningLoop(forceRestart = true) }, 400)
-        }
-    }
-
-    private fun startListeningLoop(forceRestart: Boolean = false) {
-        if (isSpeaking || isProcessing) return
-        if (isListening && !forceRestart) return
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-            != PackageManager.PERMISSION_GRANTED
-        ) return
-
-        try {
-            if (speechRecognizer == null) {
-                initSpeechRecognizer()
-            }
-            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
-                putExtra(RecognizerIntent.EXTRA_LANGUAGE, "tr-TR")
-                putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
-                // Konuşma süresini ve sessizlik toleransını 10 saniyeye çıkar
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_MINIMUM_LENGTH_MILLIS, 10000L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 10000L)
-                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 10000L)
-                putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
-            }
-            speechRecognizer?.cancel()
-            speechRecognizer?.startListening(intent)
-            resetSilenceTimer()
-        } catch (_: Exception) {
-            isListening = false
-            cancelSilenceTimer()
-            mainHandler.postDelayed({ startListeningLoop(forceRestart = true) }, 1200)
-        }
-    }
-
     private fun askBackend(command: String) {
         isProcessing = true
-        isListening = false
-        cancelSilenceTimer()
-        try { speechRecognizer?.cancel() } catch (_: Exception) {}
         statusText.text = "DÜŞÜNÜYOR..."
         transcriptText.text = "Sen: $command"
         hologramView.setActiveState(HologramView.State.THINKING)
@@ -393,14 +342,12 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun speak(text: String) {
         try {
-            cancelSilenceTimer()
             val params = Bundle()
             tts?.speak(text, TextToSpeech.QUEUE_FLUSH, params, "JARVIS_REPLY")
         } catch (_: Exception) {
             isSpeaking = false
-            statusText.text = "\"JARVIS\" DEYİN VEYA DOKUNUN"
+            statusText.text = "KONUŞMAK İÇİN DOKUNUN"
             hologramView.setActiveState(HologramView.State.IDLE)
-            mainHandler.postDelayed({ startListeningLoop(forceRestart = true) }, 800)
         }
     }
 
@@ -411,7 +358,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == 100 && grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
-            startListeningLoop(forceRestart = true)
+            startFreshListening()
         } else {
             statusText.text = "MİKROFON İZNİ GEREKLİ"
         }
@@ -419,8 +366,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onDestroy() {
         scope.cancel()
-        cancelSilenceTimer()
-        try { speechRecognizer?.destroy() } catch (_: Exception) {}
+        stopListening()
         try { tts?.shutdown() } catch (_: Exception) {}
         super.onDestroy()
     }
