@@ -1,7 +1,0 @@
-<resources>
-    <style name="Theme.Jarvis" parent="Theme.MaterialComponents.DayNight.NoActionBar">
-        <item name="android:windowBackground">#020814</item>
-        <item name="android:statusBarColor">#020814</item>
-        <item name="android:navigationBarColor">#020814</item>
-    </style>
-</resources>
