@@ -1,8 +1,6 @@
 package com.jarvis.assistant
-import android.graphics.PointF
 import android.content.Context
 import android.graphics.Bitmap
-import android.util.PointF
 import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
