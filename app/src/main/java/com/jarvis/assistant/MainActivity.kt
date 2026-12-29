@@ -13,6 +13,9 @@ import android.graphics.drawable.GradientDrawable
 import android.hardware.camera2.*
 import android.location.Location
 import android.location.LocationManager
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
@@ -42,31 +45,38 @@ import org.json.JSONObject
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.sin
 
 class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private val BACKEND_URL = "https://jarvis-backend.kalkanerdem2021.workers.dev"
 
     private lateinit var prefs: SharedPreferences
-    private lateinit var chatContainer: LinearLayout
-    private lateinit var chatScroll: ScrollView
-    private lateinit var inputField: EditText
-    private lateinit var statusBadge: TextView
-    private lateinit var micBtn: TextView
+    private lateinit var arcReactor: ArcReactorView
+    private lateinit var statusText: TextView
+    private lateinit var replyTextView: TextView
     private lateinit var leftDock: LinearLayout
     private lateinit var rightDock: LinearLayout
 
-    // Kamera & El Takip bileşenleri
-    private lateinit var cameraOverlay: FrameLayout
+    // Kamera & El Takip (Uygulamaların arkasında çalışır)
     private lateinit var cameraTexture: TextureView
     private lateinit var handCursor: View
-    private lateinit var handStatusText: TextView
     private var cameraDevice: CameraDevice? = null
     private var captureSession: CameraCaptureSession? = null
     private var cameraOpen = false
-    private var lastFrameBrightness = 0
+
+    // El takip yumuşatma (EMA - titremeyi önler)
+    private var smoothX = 0.5f
+    private var smoothY = 0.5f
+    private var lastSkinCount = 0
     private var lastHandActionTime = 0L
     private var selectedHandAppPkg: String? = null
+
+    // Çift alkış algılama
+    private var audioRecord: AudioRecord? = null
+    @Volatile private var clapListening = false
+    private var lastClapTime = 0L
 
     private var installedApps: List<AppEntry> = emptyList()
     private val recentBackgroundApps = mutableListOf<AppEntry>()
@@ -106,8 +116,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         try {
             tts = TextToSpeech(this, this)
         } catch (_: Exception) {}
-
-        addChatBubble("Merhaba! Ben JARVIS. Sorunu yazabilir, \"Jarvis\" deyip konuşabilir, sağ/soldaki uygulamalara dokunabilir veya kamerayla el takibini açabilirsin.", false)
     }
 
     private fun loadInstalledApps(): List<AppEntry> {
@@ -165,13 +173,15 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     override fun onResume() {
         super.onResume()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED && !cameraOpen) {
-            restartWakeWordListening(600)
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            startClapDetector()
+            if (!cameraOpen) restartWakeWordListening(600)
         }
     }
 
     override fun onPause() {
         super.onPause()
+        stopClapDetector()
         stopListening()
         stopCamera()
         try { tts?.stop() } catch (_: Exception) {}
@@ -187,9 +197,21 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun setupUI() {
         val rootFrame = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#0D1117"))
+            setBackgroundColor(Color.parseColor("#020814"))
         }
 
+        // 1. KATMAN: Kamera önizlemesi (açıldığında arka planda yarı şeffaf durur, uygulamalar görünür kalır)
+        cameraTexture = TextureView(this).apply {
+            visibility = View.GONE
+            alpha = 0.50f
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        rootFrame.addView(cameraTexture)
+
+        // 2. KATMAN: Ana Sade Arayüz
         val mainLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = FrameLayout.LayoutParams(
@@ -198,32 +220,20 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             )
         }
 
-        // ÜST BAR (Geniş & ChatGPT tarzı + Kamera + Ayarlar + Sağ en üstte Tüm Uygulamalar Klasörü)
+        // ÜST BAR
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#161B22"))
-            setPadding(24, 36, 20, 20)
+            setPadding(28, 44, 24, 16)
         }
 
         val title = TextView(this).apply {
-            text = "JARVIS"
-            textSize = 22f
-            setTextColor(Color.parseColor("#58A6FF"))
-            typeface = Typeface.DEFAULT_BOLD
+            text = "J . A . R . V . I . S"
+            textSize = 19f
+            setTextColor(Color.parseColor("#00E5FF"))
+            letterSpacing = 0.22f
+            typeface = Typeface.MONOSPACE
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-
-        statusBadge = TextView(this).apply {
-            text = "Hazır"
-            textSize = 12f
-            setTextColor(Color.parseColor("#7EE787"))
-            background = roundedBg("#1F2937", 20f)
-            setPadding(18, 8, 18, 8)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { rightMargin = 12 }
         }
 
         val camBtn = makeIconBtn("📷") { toggleCameraOverlay() }
@@ -231,14 +241,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val folderBtn = makeIconBtn("⊞") { showAllAppsFolderDialog() }
 
         topBar.addView(title)
-        topBar.addView(statusBadge)
         topBar.addView(camBtn)
         topBar.addView(settingsBtn)
         topBar.addView(folderBtn)
 
-        // ORTA ALAN: Sol Uygulamalar | Geniş ChatGPT Sohbet Alanı | Sağ Uygulamalar
+        // ORTA ALAN: Sol Uygulamalar | Ark Reaktörü | Sağ Uygulamalar
         val middleRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
             )
@@ -246,192 +256,101 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         leftDock = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL or Gravity.TOP
-            setBackgroundColor(Color.parseColor("#11161D"))
-            setPadding(6, 16, 6, 16)
-            layoutParams = LinearLayout.LayoutParams(96, LinearLayout.LayoutParams.MATCH_PARENT)
+            gravity = Gravity.CENTER
+            setPadding(10, 16, 4, 16)
+            layoutParams = LinearLayout.LayoutParams(92, LinearLayout.LayoutParams.MATCH_PARENT)
         }
 
-        chatScroll = ScrollView(this).apply {
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
-            setPadding(16, 16, 16, 16)
-        }
-        chatContainer = LinearLayout(this).apply {
+        val centerCol = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            )
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
         }
-        chatScroll.addView(chatContainer)
+
+        arcReactor = ArcReactorView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f
+            )
+            setOnClickListener { handleReactorTap() }
+        }
+
+        statusText = TextView(this).apply {
+            text = "\"HEY JARVIS\" VEYA ÇİFT ALKIŞ"
+            textSize = 13f
+            setTextColor(Color.parseColor("#4FC3F7"))
+            letterSpacing = 0.14f
+            gravity = Gravity.CENTER
+            typeface = Typeface.MONOSPACE
+            setPadding(12, 8, 12, 12)
+        }
+
+        replyTextView = TextView(this).apply {
+            text = ""
+            textSize = 15f
+            setTextColor(Color.parseColor("#E1F5FE"))
+            gravity = Gravity.CENTER
+            maxLines = 4
+            setPadding(16, 4, 16, 20)
+        }
+
+        centerCol.addView(arcReactor)
+        centerCol.addView(statusText)
+        centerCol.addView(replyTextView)
 
         rightDock = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER_HORIZONTAL or Gravity.TOP
-            setBackgroundColor(Color.parseColor("#11161D"))
-            setPadding(6, 16, 6, 16)
-            layoutParams = LinearLayout.LayoutParams(96, LinearLayout.LayoutParams.MATCH_PARENT)
+            gravity = Gravity.CENTER
+            setPadding(4, 16, 10, 16)
+            layoutParams = LinearLayout.LayoutParams(92, LinearLayout.LayoutParams.MATCH_PARENT)
         }
 
         populateSideDocks()
 
         middleRow.addView(leftDock)
-        middleRow.addView(chatScroll)
+        middleRow.addView(centerCol)
         middleRow.addView(rightDock)
 
-        // YAZI / SES GİRİŞ ÇUBUĞU
-        val inputBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#161B22"))
-            setPadding(16, 14, 16, 14)
-        }
-
-        inputField = EditText(this).apply {
-            hint = "JARVIS'e bir şey sor..."
-            setHintTextColor(Color.parseColor("#8B949E"))
-            setTextColor(Color.WHITE)
-            textSize = 15f
-            background = roundedBg("#21262D", 28f, "#30363D")
-            setPadding(28, 18, 28, 18)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = 10
-            }
-        }
-
-        micBtn = TextView(this).apply {
-            text = "🎤"
-            textSize = 20f
-            gravity = Gravity.CENTER
-            background = roundedBg("#1F6FEB", 40f)
-            layoutParams = LinearLayout.LayoutParams(76, 76).apply { rightMargin = 8 }
-            setOnClickListener { handleMicTap() }
-        }
-
-        val sendBtn = TextView(this).apply {
-            text = "➤"
-            textSize = 20f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            background = roundedBg("#238636", 40f)
-            layoutParams = LinearLayout.LayoutParams(76, 76)
-            setOnClickListener {
-                val txt = inputField.text.toString().trim()
-                if (txt.isNotEmpty()) {
-                    inputField.setText("")
-                    addChatBubble(txt, true)
-                    askBackend(txt)
-                }
-            }
-        }
-
-        inputBar.addView(inputField)
-        inputBar.addView(micBtn)
-        inputBar.addView(sendBtn)
-
-        // EN ALT ARKA PLAN YÖNETİMİ ÇUBUĞU
-        val bottomBgBar = LinearLayout(this).apply {
+        // EN ALT İNCE ARKA PLAN YÖNETİMİ
+        val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#0A0D12"))
-            setPadding(16, 10, 16, 14)
+            setPadding(16, 8, 16, 28)
         }
 
-        val bgManageBtn = TextView(this).apply {
-            text = "🗂 Arka Plan Yönetimi"
-            textSize = 13f
-            setTextColor(Color.parseColor("#C9D1D9"))
-            background = roundedBg("#21262D", 20f)
+        val bgBtn = TextView(this).apply {
+            text = "🗂 Arka Plan"
+            textSize = 12f
+            setTextColor(Color.parseColor("#90CAF9"))
+            background = roundedBg("#220A192F", 24f, "#3300E5FF")
             setPadding(28, 12, 28, 12)
             setOnClickListener { showBackgroundManagerDialog() }
         }
-
-        val homeBtn = TextView(this).apply {
-            text = "⌂ Ana Ekran"
-            textSize = 13f
-            setTextColor(Color.parseColor("#C9D1D9"))
-            background = roundedBg("#21262D", 20f)
-            setPadding(28, 12, 28, 12)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = 16 }
-            setOnClickListener {
-                val home = Intent(Intent.ACTION_MAIN).apply {
-                    addCategory(Intent.CATEGORY_HOME)
-                    flags = Intent.FLAG_ACTIVITY_NEW_TASK
-                }
-                startActivity(home)
-            }
-        }
-
-        bottomBgBar.addView(bgManageBtn)
-        bottomBgBar.addView(homeBtn)
+        bottomBar.addView(bgBtn)
 
         mainLayout.addView(topBar)
         mainLayout.addView(middleRow)
-        mainLayout.addView(inputBar)
-        mainLayout.addView(bottomBgBar)
-
-        // KAMERA EL TAKİP KATMANI (Üstte açılır/kapanır)
-        cameraOverlay = FrameLayout(this).apply {
-            visibility = View.GONE
-            setBackgroundColor(Color.BLACK)
-        }
-        cameraTexture = TextureView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        }
-        handCursor = View(this).apply {
-            background = roundedBg("#00E5FF", 30f, "#FFFFFF")
-            layoutParams = FrameLayout.LayoutParams(44, 44)
-        }
-        handStatusText = TextView(this).apply {
-            text = "El Takibi Aktif • Aç: Uygulama Aç / Kapat: Ana Ekran"
-            textSize = 14f
-            setTextColor(Color.WHITE)
-            background = roundedBg("#88000000", 16f)
-            setPadding(24, 14, 24, 14)
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            ).apply { topMargin = 48 }
-        }
-        val closeCamBtn = TextView(this).apply {
-            text = "✕ Kapat"
-            textSize = 15f
-            setTextColor(Color.WHITE)
-            background = roundedBg("#CCDA3633", 24f)
-            setPadding(32, 16, 32, 16)
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
-            ).apply { bottomMargin = 64 }
-            setOnClickListener { toggleCameraOverlay() }
-        }
-
-        cameraOverlay.addView(cameraTexture)
-        cameraOverlay.addView(handCursor)
-        cameraOverlay.addView(handStatusText)
-        cameraOverlay.addView(closeCamBtn)
-
+        mainLayout.addView(bottomBar)
         rootFrame.addView(mainLayout)
-        rootFrame.addView(cameraOverlay)
+
+        // 3. KATMAN: El Takip İmleci (Kamera açıkken görünür, tüm arayüzün üstünde akar)
+        handCursor = View(this).apply {
+            visibility = View.GONE
+            background = roundedBg("#00E5FF", 30f, "#FFFFFF")
+            layoutParams = FrameLayout.LayoutParams(36, 36)
+        }
+        rootFrame.addView(handCursor)
+
         setContentView(rootFrame)
     }
 
     private fun makeIconBtn(symbol: String, onClick: () -> Unit): TextView {
         return TextView(this).apply {
             text = symbol
-            textSize = 20f
-            setTextColor(Color.WHITE)
+            textSize = 19f
+            setTextColor(Color.parseColor("#B3E5FC"))
             gravity = Gravity.CENTER
-            background = roundedBg("#21262D", 18f)
-            layoutParams = LinearLayout.LayoutParams(68, 68).apply { leftMargin = 8 }
+            background = roundedBg("#330D2137", 20f, "#3300E5FF")
+            layoutParams = LinearLayout.LayoutParams(66, 66).apply { leftMargin = 10 }
             setOnClickListener { onClick() }
         }
     }
@@ -445,14 +364,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             val btn = TextView(this).apply {
                 text = shortName
                 textSize = 11f
-                setTextColor(Color.WHITE)
+                setTextColor(Color.parseColor("#E1F5FE"))
                 gravity = Gravity.CENTER
-                background = roundedBg("#1F2937", 20f, "#30363D")
-                layoutParams = LinearLayout.LayoutParams(76, 76).apply { bottomMargin = 14 }
+                background = roundedBg("#660D2137", 22f, "#4400E5FF")
+                layoutParams = LinearLayout.LayoutParams(72, 72).apply { bottomMargin = 16 }
                 setOnClickListener { launchApp(app) }
                 setOnLongClickListener {
                     selectedHandAppPkg = app.packageName
-                    Toast.makeText(this@MainActivity, "El takibi uygulaması: ${app.label}", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "El takibi hedefi: ${app.label}", Toast.LENGTH_SHORT).show()
                     true
                 }
             }
@@ -476,7 +395,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun showAllAppsFolderDialog() {
         val scroll = ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#0D1117"))
+            setBackgroundColor(Color.parseColor("#081220"))
         }
         val grid = GridLayout(this).apply {
             columnCount = 3
@@ -490,7 +409,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 maxLines = 2
                 gravity = Gravity.CENTER
                 setTextColor(Color.WHITE)
-                background = roundedBg("#1F2937", 18f, "#30363D")
+                background = roundedBg("#16263A", 18f, "#3300E5FF")
                 setPadding(12, 24, 12, 24)
                 layoutParams = GridLayout.LayoutParams().apply {
                     width = 0
@@ -514,7 +433,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (recentBackgroundApps.isEmpty()) {
             AlertDialog.Builder(this)
                 .setTitle("Arka Plan Yönetimi")
-                .setMessage("Henüz JARVIS üzerinden açılan bir uygulama yok.")
+                .setMessage("Henüz açılan uygulama yok.")
                 .setPositiveButton("Tamam", null)
                 .show()
             return
@@ -522,43 +441,16 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val names = recentBackgroundApps.map { it.label }.toTypedArray()
         AlertDialog.Builder(this)
             .setTitle("Arka Plandaki Uygulamalar")
-            .setItems(names) { _, which ->
-                launchApp(recentBackgroundApps[which])
-            }
-            .setNeutralButton("Listeyi Temizle") { _, _ ->
-                recentBackgroundApps.clear()
-                Toast.makeText(this, "Arka plan listesi temizlendi", Toast.LENGTH_SHORT).show()
-            }
+            .setItems(names) { _, which -> launchApp(recentBackgroundApps[which]) }
+            .setNeutralButton("Temizle") { _, _ -> recentBackgroundApps.clear() }
             .setNegativeButton("Kapat", null)
             .show()
-    }
-
-    private fun addChatBubble(text: String, isUser: Boolean) {
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = if (isUser) Gravity.END else Gravity.START
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = 14 }
-        }
-        val bubble = TextView(this).apply {
-            this.text = text
-            textSize = 15f
-            setTextColor(Color.WHITE)
-            background = roundedBg(if (isUser) "#1F6FEB" else "#21262D", 22f)
-            setPadding(24, 16, 24, 16)
-            maxWidth = (resources.displayMetrics.widthPixels * 0.62).toInt()
-        }
-        row.addView(bubble)
-        chatContainer.addView(row)
-        chatScroll.post { chatScroll.fullScroll(View.FOCUS_DOWN) }
     }
 
     private fun showPluginsSettingsDialog() {
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#161B22"))
+            setBackgroundColor(Color.parseColor("#0A192F"))
             setPadding(40, 28, 40, 16)
         }
         fun addRow(label: String, key: String, def: Boolean): Switch {
@@ -572,13 +464,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             }
         }
         val gmailSw = addRow("📧 Gmail Eklentisi", "plugin_gmail", true)
-        val gmailInput = EditText(this).apply {
-            hint = "Gmail adresiniz (isteğe bağlı)"
-            setHintTextColor(Color.parseColor("#8B949E"))
-            setTextColor(Color.WHITE)
-            setText(prefs.getString("gmail_address", ""))
-        }
-        container.addView(gmailInput)
         val waSw = addRow("💬 WhatsApp Eklentisi", "plugin_whatsapp", true)
         val calSw = addRow("📅 Takvim Eklentisi", "plugin_calendar", true)
         val conSw = addRow("👥 Rehber Eklentisi", "plugin_contacts", true)
@@ -586,25 +471,88 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val camSw = addRow("📷 Kamera El Takibi", "plugin_camera", true)
 
         AlertDialog.Builder(this)
-            .setTitle("JARVIS Eklenti Ayarları")
+            .setTitle("JARVIS Ayarları")
             .setView(container)
             .setPositiveButton("Kaydet") { _, _ ->
                 prefs.edit()
                     .putBoolean("plugin_gmail", gmailSw.isChecked)
-                    .putString("gmail_address", gmailInput.text.toString().trim())
                     .putBoolean("plugin_whatsapp", waSw.isChecked)
                     .putBoolean("plugin_calendar", calSw.isChecked)
                     .putBoolean("plugin_contacts", conSw.isChecked)
                     .putBoolean("plugin_sms", smsSw.isChecked)
                     .putBoolean("plugin_camera", camSw.isChecked)
                     .apply()
-                Toast.makeText(this, "Eklentiler kaydedildi", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("İptal", null)
             .show()
     }
 
-    // --- KAMERA & EL TAKİP ---
+    // --- ÇİFT ALKIŞ ALGILAYICI ---
+    @SuppressLint("MissingPermission")
+    private fun startClapDetector() {
+        if (clapListening) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
+
+        val sampleRate = 16000
+        val minBuf = AudioRecord.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
+        if (minBuf <= 0) return
+
+        try {
+            audioRecord = AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuf
+            )
+            audioRecord?.startRecording()
+            clapListening = true
+
+            scope.launch(Dispatchers.IO) {
+                val buf = ShortArray(minBuf)
+                while (clapListening) {
+                    if (isSpeaking || isProcessing || isListening) {
+                        delay(150)
+                        continue
+                    }
+                    val read = audioRecord?.read(buf, 0, buf.size) ?: 0
+                    if (read > 0) {
+                        var maxAmp = 0
+                        for (i in 0 until read) {
+                            val a = abs(buf[i].toInt())
+                            if (a > maxAmp) maxAmp = a
+                        }
+                        if (maxAmp > 23000) {
+                            val now = System.currentTimeMillis()
+                            if (now - lastClapTime in 250L..900L) {
+                                lastClapTime = 0L
+                                withContext(Dispatchers.Main) {
+                                    stopClapDetector()
+                                    wakeUpAndListen()
+                                }
+                            } else {
+                                lastClapTime = now
+                            }
+                            delay(180)
+                        }
+                    }
+                }
+            }
+        } catch (_: Exception) {
+            clapListening = false
+        }
+    }
+
+    private fun stopClapDetector() {
+        clapListening = false
+        try {
+            audioRecord?.stop()
+            audioRecord?.release()
+        } catch (_: Exception) {}
+        audioRecord = null
+    }
+
+    // --- KAMERA & YUMUŞATILMIŞ EL TAKİBİ ---
     private fun toggleCameraOverlay() {
         if (!prefs.getBoolean("plugin_camera", true)) {
             Toast.makeText(this, "Kamera eklentisi ayarlardan kapalı.", Toast.LENGTH_SHORT).show()
@@ -616,11 +564,13 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         if (cameraOpen) {
             stopCamera()
-            cameraOverlay.visibility = View.GONE
-            restartWakeWordListening(400)
+            cameraTexture.visibility = View.GONE
+            handCursor.visibility = View.GONE
+            statusText.text = "\"HEY JARVIS\" VEYA ÇİFT ALKIŞ"
         } else {
-            stopListening()
-            cameraOverlay.visibility = View.VISIBLE
+            cameraTexture.visibility = View.VISIBLE
+            handCursor.visibility = View.VISIBLE
+            statusText.text = "EL TAKİBİ AKTİF (AÇ: UYGULAMA / KAPAT: ARKA PLAN)"
             startCamera()
         }
     }
@@ -675,8 +625,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val bmp = cameraTexture.getBitmap(64, 64) ?: return
         var sumX = 0L
         var sumY = 0L
-        var count = 0L
-        var brightnessSum = 0L
+        var count = 0
 
         for (y in 0 until 64 step 2) {
             for (x in 0 until 64 step 2) {
@@ -684,8 +633,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 val r = Color.red(p)
                 val g = Color.green(p)
                 val b = Color.blue(p)
-                brightnessSum += (r + g + b)
-                // Cilt rengi / el bölgesi filtresi
                 if (r > 95 && g > 40 && b > 20 && r > g && r > b && abs(r - g) > 15) {
                     sumX += (64 - x) // Ön kamera ayna düzeltmesi
                     sumY += y
@@ -695,39 +642,35 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         bmp.recycle()
 
-        if (count > 20) {
-            val avgX = (sumX / count).toFloat() / 64f
-            val avgY = (sumY / count).toFloat() / 64f
-            handCursor.x = avgX * cameraOverlay.width - 22
-            handCursor.y = avgY * cameraOverlay.height - 22
+        if (count > 18) {
+            val targetX = (sumX.toFloat() / count) / 64f
+            val targetY = (sumY.toFloat() / count) / 64f
+
+            // EMA yumuşatma filtresi: titremeyi ve takılmayı azaltır
+            val alpha = 0.25f
+            smoothX += (targetX - smoothX) * alpha
+            smoothY += (targetY - smoothY) * alpha
+
+            val parentW = (handCursor.parent as? View)?.width ?: resources.displayMetrics.widthPixels
+            val parentH = (handCursor.parent as? View)?.height ?: resources.displayMetrics.heightPixels
+
+            handCursor.x = (smoothX * parentW - 18).coerceIn(0f, (parentW - 36).toFloat())
+            handCursor.y = (smoothY * parentH - 18).coerceIn(0f, (parentH - 36).toFloat())
         }
 
-        val avgBrightness = (brightnessSum / (32 * 32)).toInt()
         val now = System.currentTimeMillis()
-        if (lastFrameBrightness > 0 && now - lastHandActionTime > 2500L) {
-            val delta = count.toInt() - lastFrameBrightness
-            if (delta > 180) {
-                // El dışa doğru açıldı -> seçili uygulamayı aç
+        if (lastSkinCount > 0 && now - lastHandActionTime > 2500L) {
+            val delta = count - lastSkinCount
+            if (delta > 160) {
                 lastHandActionTime = now
-                handStatusText.text = "El açıldı → Uygulama açılıyor"
-                val pkg = selectedHandAppPkg
-                val app = installedApps.firstOrNull { it.packageName == pkg }
-                if (app != null) {
-                    stopCamera()
-                    cameraOverlay.visibility = View.GONE
-                    launchApp(app)
-                }
-            } else if (delta < -180) {
-                // El kapandı -> arka plana al
+                val app = installedApps.firstOrNull { it.packageName == selectedHandAppPkg }
+                if (app != null) launchApp(app)
+            } else if (delta < -160) {
                 lastHandActionTime = now
-                handStatusText.text = "El kapandı → Arka plana alınıyor"
-                stopCamera()
-                cameraOverlay.visibility = View.GONE
                 moveTaskToBack(true)
             }
         }
-        lastFrameBrightness = count.toInt().coerceAtLeast(1)
-        if (avgBrightness == 0) lastFrameBrightness = 0
+        lastSkinCount = count
     }
 
     private fun stopCamera() {
@@ -739,15 +682,21 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     }
 
     // --- SES & KOMUT ---
-    private fun handleMicTap() {
+    private fun handleReactorTap() {
         if (isProcessing) return
         if (isSpeaking) try { tts?.stop() } catch (_: Exception) {}
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             requestNeededPermissions()
             return
         }
+        stopClapDetector()
+        wakeUpAndListen()
+    }
+
+    private fun wakeUpAndListen() {
         awaitingCommand = true
-        statusBadge.text = "Dinliyorum..."
+        statusText.text = "DİNLİYORUM..."
+        arcReactor.setState(ArcReactorView.State.LISTENING)
         startFreshListening()
     }
 
@@ -762,14 +711,15 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
     private fun restartWakeWordListening(delayMs: Long = 500) {
         mainHandler.postDelayed({
-            if (!isSpeaking && !isProcessing && !cameraOpen && !isFinishing && !isDestroyed) {
+            if (!isSpeaking && !isProcessing && !isFinishing && !isDestroyed) {
+                startClapDetector()
                 startFreshListening()
             }
         }, delayMs)
     }
 
     private fun startFreshListening() {
-        if (isSpeaking || isProcessing || cameraOpen) return
+        if (isSpeaking || isProcessing) return
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) return
         stopListening()
         if (!SpeechRecognizer.isRecognitionAvailable(this)) return
@@ -779,13 +729,17 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             speechRecognizer?.setRecognitionListener(object : RecognitionListener {
                 override fun onReadyForSpeech(params: Bundle?) { isListening = true }
                 override fun onBeginningOfSpeech() {}
-                override fun onRmsChanged(rmsdB: Float) {}
+                override fun onRmsChanged(rmsdB: Float) {
+                    if (awaitingCommand) arcReactor.setAudioLevel(rmsdB)
+                }
                 override fun onBufferReceived(buffer: ByteArray?) {}
                 override fun onEndOfSpeech() {}
                 override fun onError(error: Int) {
                     stopListening()
-                    if (!isSpeaking && !isProcessing && !cameraOpen) {
-                        statusBadge.text = "Hazır"
+                    if (!isSpeaking && !isProcessing) {
+                        awaitingCommand = false
+                        statusText.text = "\"HEY JARVIS\" VEYA ÇİFT ALKIŞ"
+                        arcReactor.setState(ArcReactorView.State.IDLE)
                         restartWakeWordListening(700)
                     }
                 }
@@ -812,13 +766,19 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun handleSpokenText(spoken: String) {
         if (spoken.isBlank()) {
             awaitingCommand = false
-            statusBadge.text = "Hazır"
+            statusText.text = "\"HEY JARVIS\" VEYA ÇİFT ALKIŞ"
+            arcReactor.setState(ArcReactorView.State.IDLE)
             restartWakeWordListening(400)
             return
         }
         val lower = spoken.lowercase(Locale("tr", "TR"))
-        val wake = lower.contains("jarvis") || lower.contains("carvis") || lower.contains("çarvis")
-        val cmd = if (wake) lower.replace("jarvis", "").replace("carvis", "").replace("çarvis", "").trim()
+        val wake = lower.contains("hey jarvis") || lower.contains("jarvis") || lower.contains("carvis") || lower.contains("çarvis")
+        val cmd = if (wake) lower
+            .replace("hey jarvis", "")
+            .replace("jarvis", "")
+            .replace("carvis", "")
+            .replace("çarvis", "")
+            .trim()
         else if (awaitingCommand) spoken
         else { restartWakeWordListening(400); return }
 
@@ -828,7 +788,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             return
         }
         awaitingCommand = false
-        addChatBubble(cmd, true)
         askBackend(cmd)
     }
 
@@ -848,9 +807,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             prefs.getBoolean("plugin_gmail", true)
         ) {
             try {
-                val savedMail = prefs.getString("gmail_address", "") ?: ""
                 startActivity(Intent(Intent.ACTION_SENDTO).apply {
-                    data = Uri.parse("mailto:$savedMail")
+                    data = Uri.parse("mailto:")
                     putExtra(Intent.EXTRA_SUBJECT, "JARVIS Notu")
                     putExtra(Intent.EXTRA_TEXT, replyText)
                 })
@@ -888,19 +846,27 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                     override fun onStart(id: String?) {
                         isSpeaking = true
-                        mainHandler.post { statusBadge.text = "Konuşuyor" }
+                        mainHandler.post {
+                            statusText.text = "KONUŞUYOR..."
+                            arcReactor.setState(ArcReactorView.State.SPEAKING)
+                        }
                     }
                     override fun onDone(id: String?) {
                         isSpeaking = false
                         mainHandler.post {
-                            statusBadge.text = "Hazır"
+                            statusText.text = "\"HEY JARVIS\" VEYA ÇİFT ALKIŞ"
+                            arcReactor.setState(ArcReactorView.State.IDLE)
                             restartWakeWordListening(300)
                         }
                     }
                     @Deprecated("Deprecated")
                     override fun onError(id: String?) {
                         isSpeaking = false
-                        mainHandler.post { statusBadge.text = "Hazır"; restartWakeWordListening(500) }
+                        mainHandler.post {
+                            statusText.text = "\"HEY JARVIS\" VEYA ÇİFT ALKIŞ"
+                            arcReactor.setState(ArcReactorView.State.IDLE)
+                            restartWakeWordListening(500)
+                        }
                     }
                 })
             } catch (_: Exception) {}
@@ -910,7 +876,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun askBackend(command: String) {
         isProcessing = true
         stopListening()
-        statusBadge.text = "Düşünüyor..."
+        stopClapDetector()
+        statusText.text = "DÜŞÜNÜYOR..."
+        arcReactor.setState(ArcReactorView.State.THINKING)
         val loc = getLastLocation()
 
         scope.launch {
@@ -943,7 +911,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 }
             }
             isProcessing = false
-            addChatBubble(replyText, false)
+            replyTextView.text = replyText
             speakText(replyText)
             tryHandleLocalPluginAction(command, replyText)
         }
@@ -954,16 +922,95 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
             tts?.speak(text, TextToSpeech.QUEUE_FLUSH, Bundle(), "JARVIS_REPLY")
         } catch (_: Exception) {
             isSpeaking = false
-            statusBadge.text = "Hazır"
+            statusText.text = "\"HEY JARVIS\" VEYA ÇİFT ALKIŞ"
+            arcReactor.setState(ArcReactorView.State.IDLE)
             restartWakeWordListening(500)
         }
     }
 
     override fun onDestroy() {
         scope.cancel()
+        stopClapDetector()
         stopListening()
         stopCamera()
         try { tts?.shutdown() } catch (_: Exception) {}
         super.onDestroy()
+    }
+}
+
+class ArcReactorView(context: Context) : View(context) {
+    enum class State { IDLE, LISTENING, THINKING, SPEAKING }
+
+    private var state = State.IDLE
+    private var angle = 0f
+    private var audioLevel = 0f
+
+    private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.STROKE
+        strokeCap = Paint.Cap.ROUND
+    }
+    private val corePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        style = Paint.Style.FILL
+    }
+
+    fun setState(newState: State) { state = newState }
+    fun setAudioLevel(rms: Float) { audioLevel = rms.coerceIn(0f, 12f) }
+
+    override fun onDraw(canvas: Canvas) {
+        super.onDraw(canvas)
+        val cx = width / 2f
+        val cy = height / 2f
+        val baseRadius = (minOf(width, height) * 0.36f) + (audioLevel * 4f)
+
+        val speed = when (state) {
+            State.IDLE -> 0.8f
+            State.LISTENING -> 2.4f
+            State.THINKING -> 5.0f
+            State.SPEAKING -> 3.2f
+        }
+        angle = (angle + speed) % 360f
+
+        val primaryColor = when (state) {
+            State.IDLE -> Color.parseColor("#00B0FF")
+            State.LISTENING -> Color.parseColor("#00E5FF")
+            State.THINKING -> Color.parseColor("#2979FF")
+            State.SPEAKING -> Color.parseColor("#80D8FF")
+        }
+
+        corePaint.shader = RadialGradient(
+            cx, cy, baseRadius * 1.45f,
+            intArrayOf(Color.argb(130, 0, 229, 255), Color.TRANSPARENT),
+            null, Shader.TileMode.CLAMP
+        )
+        canvas.drawCircle(cx, cy, baseRadius * 1.45f, corePaint)
+
+        ringPaint.color = primaryColor
+        ringPaint.strokeWidth = 7f
+        val outerRect = RectF(cx - baseRadius * 1.15f, cy - baseRadius * 1.15f, cx + baseRadius * 1.15f, cy + baseRadius * 1.15f)
+        for (i in 0 until 4) {
+            canvas.drawArc(outerRect, angle + i * 90f, 55f, false, ringPaint)
+        }
+
+        ringPaint.strokeWidth = 4f
+        ringPaint.alpha = 185
+        val midRect = RectF(cx - baseRadius * 0.85f, cy - baseRadius * 0.85f, cx + baseRadius * 0.85f, cy + baseRadius * 0.85f)
+        for (i in 0 until 6) {
+            canvas.drawArc(midRect, -angle * 1.4f + i * 60f, 35f, false, ringPaint)
+        }
+
+        ringPaint.alpha = 255
+        ringPaint.strokeWidth = 9f
+        canvas.drawCircle(cx, cy, baseRadius * 0.42f, ringPaint)
+
+        corePaint.shader = null
+        corePaint.color = primaryColor
+        for (i in 0 until 8) {
+            val rad = Math.toRadians((angle * 1.2 + i * 45).toDouble())
+            val px = cx + (baseRadius * 0.65f * cos(rad)).toFloat()
+            val py = cy + (baseRadius * 0.65f * sin(rad)).toFloat()
+            canvas.drawCircle(px, py, 6f, corePaint)
+        }
+
+        postInvalidateOnAnimation()
     }
 }
