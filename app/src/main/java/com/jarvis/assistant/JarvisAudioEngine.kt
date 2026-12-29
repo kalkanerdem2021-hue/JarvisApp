@@ -216,13 +216,12 @@ class JarvisAudioEngine(
 
     private fun ensureModelDownloaded(): File {
         val modelDirectory = File(context.filesDir, MODEL_NAME)
-        val requiredFiles = listOf("am", "conf", "graph", "ivector")
-        if (modelDirectory.isDirectory && requiredFiles.all { File(modelDirectory, it).exists() }) return modelDirectory
+        if (isUsableModel(modelDirectory)) return modelDirectory
+        if (modelDirectory.exists()) modelDirectory.deleteRecursively()
 
-        val archive = File(context.filesDir, "$MODEL_NAME.zip.part")
-        val completedArchive = File(context.filesDir, "$MODEL_NAME.zip")
-        if (completedArchive.exists()) completedArchive.delete()
-        if (archive.exists()) archive.delete()
+        val archive = File(context.filesDir, "$MODEL_NAME.zip")
+        val partial = File(context.filesDir, "$MODEL_NAME.zip.part")
+        partial.delete()
 
         val connection = (URL(MODEL_URL).openConnection() as HttpURLConnection).apply {
             connectTimeout = 20_000
@@ -236,25 +235,52 @@ class JarvisAudioEngine(
                 throw IllegalStateException("Türkçe model indirilemedi (HTTP ${connection.responseCode}).")
             }
             BufferedInputStream(connection.inputStream).use { input ->
-                BufferedOutputStream(FileOutputStream(archive)).use { output -> input.copyTo(output, 32 * 1024) }
+                BufferedOutputStream(FileOutputStream(partial)).use { output -> input.copyTo(output, 32 * 1024) }
             }
         } finally {
             connection.disconnect()
         }
 
-        val actualHash = sha256(archive)
+        val actualHash = sha256(partial)
         if (!actualHash.equals(MODEL_SHA256, ignoreCase = true)) {
-            archive.delete()
+            partial.delete()
             throw SecurityException("Ses modeli doğrulaması başarısız oldu; indirilen dosya kullanılmadı.")
         }
-        if (modelDirectory.exists()) modelDirectory.deleteRecursively()
-        unzipSafely(archive, context.filesDir)
-        archive.delete()
-        if (!modelDirectory.isDirectory || !File(modelDirectory, "am").exists()) {
-            modelDirectory.deleteRecursively()
-            throw IllegalStateException("Türkçe ses modeli açıldı ancak dosyaları eksik.")
+        if (!partial.renameTo(archive)) {
+            partial.copyTo(archive, overwrite = true)
+            partial.delete()
+        }
+
+        // ZIP sağlayıcıları model klasörünü köke koyabilir veya fazladan bir klasörün içine sarabilir.
+        // Bu yüzden dosyaları doğrudan filesDir'e açıp sabit bir yol varsaymıyoruz.
+        val extractionRoot = File(context.filesDir, "$MODEL_NAME-extract")
+        if (extractionRoot.exists()) extractionRoot.deleteRecursively()
+        if (!extractionRoot.mkdirs()) throw IllegalStateException("Ses modeli için geçici klasör oluşturulamadı.")
+        try {
+            unzipSafely(archive, extractionRoot)
+            val candidate = extractionRoot.walkTopDown().firstOrNull { isUsableModel(it) }
+                ?: throw IllegalStateException("Türkçe ses modeli açıldı ancak gerekli am/conf/graph dosyaları bulunamadı.")
+            candidate.copyRecursively(modelDirectory, overwrite = true)
+            if (!isUsableModel(modelDirectory)) {
+                modelDirectory.deleteRecursively()
+                throw IllegalStateException("Türkçe ses modeli açıldı ancak dosyaları eksik.")
+            }
+        } finally {
+            extractionRoot.deleteRecursively()
+            archive.delete()
+            partial.delete()
         }
         return modelDirectory
+    }
+
+    private fun isUsableModel(directory: File): Boolean {
+        if (!directory.isDirectory) return false
+        val am = File(directory, "am")
+        val conf = File(directory, "conf")
+        val graph = File(directory, "graph")
+        return am.isDirectory && conf.isDirectory && graph.isDirectory &&
+            am.walkTopDown().any { it.isFile } && conf.walkTopDown().any { it.isFile } &&
+            graph.walkTopDown().any { it.isFile }
     }
 
     private fun sha256(file: File): String {
