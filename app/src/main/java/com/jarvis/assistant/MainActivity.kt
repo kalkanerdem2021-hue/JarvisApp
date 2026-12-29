@@ -60,6 +60,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var replyTextView: TextView
     private lateinit var leftDock: LinearLayout
     private lateinit var rightDock: LinearLayout
+    private lateinit var mainUiLayout: LinearLayout
+    private lateinit var cameraLogo: TextView
 
     // Kamera ve gerçek el takibi (MediaPipe Hand Landmarker)
     private lateinit var cameraTexture: TextureView
@@ -177,6 +179,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         voiceEngine?.pause()
         stopCamera()
         cameraTexture.visibility = View.GONE
+        cameraLogo.visibility = View.GONE
+        mainUiLayout.visibility = View.VISIBLE
         handCursor.visibility = View.GONE
         try { tts?.stop() } catch (_: Exception) {}
         super.onPause()
@@ -223,7 +227,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
 
         cameraTexture = TextureView(this).apply {
             visibility = View.GONE
-            alpha = 0.50f
+            alpha = 1.0f
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -231,7 +235,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         rootFrame.addView(cameraTexture)
 
-        val mainLayout = LinearLayout(this).apply {
+        mainUiLayout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -343,10 +347,26 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
         bottomBar.addView(bgBtn)
 
-        mainLayout.addView(topBar)
-        mainLayout.addView(middleRow)
-        mainLayout.addView(bottomBar)
-        rootFrame.addView(mainLayout)
+        mainUiLayout.addView(topBar)
+        mainUiLayout.addView(middleRow)
+        mainUiLayout.addView(bottomBar)
+        rootFrame.addView(mainUiLayout)
+
+        cameraLogo = TextView(this).apply {
+            text = "J.A.R.V.I.S."
+            textSize = 17f
+            letterSpacing = 0.20f
+            typeface = Typeface.DEFAULT_BOLD
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setShadowLayer(12f, 0f, 0f, Color.CYAN)
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply { topMargin = 28 }
+        }
+        rootFrame.addView(cameraLogo)
 
         handCursor = View(this).apply {
             visibility = View.GONE
@@ -580,10 +600,14 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         if (cameraOpen) {
             stopCamera()
             cameraTexture.visibility = View.GONE
+            cameraLogo.visibility = View.GONE
+            mainUiLayout.visibility = View.VISIBLE
             handCursor.visibility = View.GONE
             statusText.text = "JARVIS DİNLİYOR · ÇİFT ALKIŞ"
         } else {
             cameraTexture.visibility = View.VISIBLE
+            cameraLogo.visibility = View.VISIBLE
+            mainUiLayout.visibility = View.GONE
             handCursor.visibility = View.VISIBLE
             statusText.text = "PARMAĞINI İZLİYORUM · SIKIŞTIRARAK SEÇ"
             startCamera()
@@ -675,7 +699,8 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 handCursor.visibility = View.VISIBLE
                 val parent = handCursor.parent as? View ?: return@resultUpdate
                 // Ön kamera görüntüsünde X ekseni ayna yönünde kullanılır.
-                val targetX = (1f - result.indexX).coerceIn(0f, 1f)
+                // Kamera önizlemesi aynalanmadığı için X koordinatını ters çevirmiyoruz.
+                val targetX = result.indexX.coerceIn(0f, 1f)
                 val targetY = result.indexY.coerceIn(0f, 1f)
                 smoothX += (targetX - smoothX) * 0.32f
                 smoothY += (targetY - smoothY) * 0.32f
