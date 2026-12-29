@@ -670,7 +670,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 if (result == null) {
                     handCursor.visibility = View.GONE
                     wasPinching = false
-                    return@post
+                    return@resultUpdate
                 }
                 handCursor.visibility = View.VISIBLE
                 val parent = handCursor.parent as? View ?: return@resultUpdate
@@ -839,7 +839,10 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                             requestError = resJson.optString("error", "Sunucu HTTP ${res.code} hatası verdi.")
                             replyText = requestError ?: "Sunucu hatası."
                         } else {
-                            replyText = resJson.optString("reply", "Yanıt alınamadı.")
+                            replyText = resJson.optString("reply",
+                                resJson.optString("response",
+                                    resJson.optString("text",
+                                        resJson.optString("answer", "Yanıt alınamadı."))))
                         }
                     }
                 } catch (e: Exception) {
